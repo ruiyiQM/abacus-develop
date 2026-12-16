@@ -1793,7 +1793,10 @@ For more information, refer to the documentation of out_mat_r, out_hsr, out_mat_
         item.annotation = "whether to output velocity matrix for librpa";
         item.category = "Output information";
         item.type = "Boolean";
-        item.description = " Velocity matrix in KS basis (in unit of eV *Angstrom). Loop layer: spin -> k -> direction -> KS_basis1 -> KS_basis2.";
+        item.description = " Velocity matrix in KS basis (in unit of eV *Angstrom). Loop layer: spin -> k -> direction "
+                           "-> KS_basis1 -> KS_basis2."
+                           " For a table read in file order, element [row, col] is <col|v|row>."
+                           " The operator v = i[H,r] omits the finite-basis Pulay response.";
         item.default_value = "False";
         item.unit = "eV * A";
         item.set_availability("basis_type==lcao");

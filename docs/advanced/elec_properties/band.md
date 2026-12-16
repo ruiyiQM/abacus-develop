@@ -63,9 +63,9 @@ This means we are using the following k-points:
 Next, run ABACUS and you will see a file named `eigs1.txt` in the output directory. 
 Plot it and you will obtain the energy band structure!
 
-If "out_proj_band" set 1, it will also produce the projected band structure in a file called PBAND_1 in xml format.
+With `out_proj_band 1` and `out_app_flag` set to 0 or 1, ABACUS writes the projected band structure for spin channel 1 to `OUT.*/pbands1.xml`. Mode 2 uses `OUT.*/pbands1g{step}.xml` for the final ionic step.
 
-The PBAND_1 file starts with number of atomic orbitals in the system, the text contents of element `<band structure>` is the same as data in the BANDS_1.dat file, such as:
+In `OUT.*/pbands1.xml`, `<norbitals>` gives the number of atomic orbitals and `<band_structure>` contains the band energies in eV. For example, the file begins as follows.
 
 ```
 <pband>
