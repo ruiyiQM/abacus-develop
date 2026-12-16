@@ -7,6 +7,12 @@
 #include "source_base/tool_title.h" // use title
 #include "source_base/global_function.h" // use READ_VALUE
 
+#include "source_base/tool_quit.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -99,6 +105,80 @@ bool read_binary_wfc_data(std::ifstream& ifs, std::complex<float>& data)
         return false;
     }
     data = std::complex<float>(static_cast<float>(real), static_cast<float>(imag));
+    return true;
+}
+
+// The file omits lat0. A change of lattice units multiplies every Cartesian
+// k point by the same positive factor, even across spin channels.
+struct KPointScale
+{
+    bool fitted = false;
+    double value = 0.0;
+};
+
+bool check_kpoint(
+    const ModuleBase::Vector3<double> &file,
+    const ModuleBase::Vector3<double> &expected,
+    const std::string &filename,
+    const int ordinal,
+    const bool binary,
+    const bool strict,
+    KPointScale &scale,
+    std::ostream &errors)
+{
+    const double file_norm = file.norm();
+    const double expected_norm = expected.norm();
+    const bool gamma = expected_norm <= 1e-6;
+    const double rtol = binary ? 1e-8 : 2e-7;
+    const double alignment = file * expected;
+    KPointScale candidate = scale;
+    double residual = file_norm;
+    double tolerance = 1e-12;
+    if (!gamma)
+    {
+        if (!candidate.fitted)
+        {
+            candidate.value = alignment / expected.norm2();
+            candidate.fitted = true;
+        }
+        const ModuleBase::Vector3<double> scaled = candidate.value * expected;
+        const ModuleBase::Vector3<double> difference = file - scaled;
+        residual = difference.norm();
+        const double scaled_norm = scaled.norm();
+        tolerance += rtol * std::max(file_norm, scaled_norm);
+    }
+
+    const bool finite = std::isfinite(file_norm) && std::isfinite(expected_norm) && std::isfinite(alignment) &&
+                        std::isfinite(candidate.value) && std::isfinite(residual) && std::isfinite(tolerance);
+    if (!finite || (!gamma && (candidate.value <= 0.0 || alignment <= 0.0)) || residual > tolerance)
+    {
+        std::ostringstream message;
+        message << std::setprecision(17) << "Cartesian k-vector mismatch in " << filename << " at k-point " << ordinal
+                << ": k_file=" << file << ", k_expected=" << expected << ", s=";
+        if (candidate.fitted)
+        {
+            message << candidate.value;
+            if (!(candidate.value > 0.0) || !std::isfinite(candidate.value))
+            {
+                message << " (invalid, must be positive and finite)";
+            }
+        }
+        else
+        {
+            message << "unset";
+        }
+        message << ", residual=" << residual << ", tolerance=" << tolerance << ". Check symmetry, KPT order and lat0.";
+        const std::string diagnostic = message.str();
+        if (strict || !finite)
+        {
+            errors << diagnostic << '\n';
+            return false;
+        }
+        ModuleBase::WARNING("read_wfc_nao", diagnostic);
+        std::cout << diagnostic << std::endl;
+    }
+    // A finite but invalid anchor accepted as a guess must never be refitted.
+    scale = candidate;
     return true;
 }
 
@@ -234,6 +314,8 @@ bool ModuleIO::read_wfc_nao(
     const int nkstot,
     const int nspin,
     const bool binary,
+    const std::vector<ModuleBase::Vector3<double>> &kvec_c,
+    const bool strict_kvec,
     const int skip_band,
     const int istep)
 {
@@ -277,6 +359,8 @@ bool ModuleIO::read_wfc_nao(
         psid.zero_out();
     }
 
+    KPointScale scale;
+    bool opened = false;
     // lambda function to read one file
     auto read_one_file = [&](const std::string& ss, 
             std::stringstream& error_message, 
@@ -287,7 +371,8 @@ bool ModuleIO::read_wfc_nao(
         const std::ios_base::openmode mode
             = binary ? (std::ios::in | std::ios::binary) : std::ios::in;
         ifs.open(ss.c_str(), mode);
-        if (!ifs)
+        opened = ifs.is_open();
+        if (!opened)
         {
             error_message << " Can't open file:" << ss << std::endl;
             return false;
@@ -309,27 +394,31 @@ bool ModuleIO::read_wfc_nao(
             return false;
         };
 
+        ModuleBase::Vector3<double> k_file;
         if (!gamma_only)
         {
+            if (kvec_c.size() < static_cast<std::size_t>(nk))
+            {
+                error_message << "Expected " << nk << " Cartesian k-vectors, got " << kvec_c.size() << " while reading "
+                              << ss << std::endl;
+                return false;
+            }
             int ik_file = 0;
-            double kx = 0.0;
-            double ky = 0.0;
-            double kz = 0.0;
             if (!read_record_value(ifs, ik_file, binary))
             {
                 return incomplete_file("the k-point index");
             }
             if (binary)
             {
-                if (!read_binary_value(ifs, kx) || !read_binary_value(ifs, ky)
-                    || !read_binary_value(ifs, kz))
+                if (!read_binary_value(ifs, k_file.x) || !read_binary_value(ifs, k_file.y) ||
+                    !read_binary_value(ifs, k_file.z))
                 {
                     return incomplete_file("the k-point vector");
                 }
             }
             else
             {
-                ifs >> kx >> ky >> kz;
+                ifs >> k_file.x >> k_file.y >> k_file.z;
                 if (!ifs)
                 {
                     return incomplete_file("the k-point vector");
@@ -378,6 +467,10 @@ bool ModuleIO::read_wfc_nao(
             {
                 return incomplete_file("band " + std::to_string(i + 1) + " metadata");
             }
+            if (!gamma_only && (!std::isfinite(ekb(ik, ib_read)) || !std::isfinite(wg(ik, ib_read))))
+            {
+                return incomplete_file("nonfinite band metadata");
+            }
             if (i+1 != ib)
             {
                 error_message << "The band index read in from file do not match the global parameter band index!\n";
@@ -398,13 +491,20 @@ bool ModuleIO::read_wfc_nao(
                     read_wfc_nao_one_data(ifs, ctot[ib_read * nlocal + j]);
                     data_read = static_cast<bool>(ifs);
                 }
-                if (!data_read)
+                const T &coefficient = ctot[ib_read * nlocal + j];
+                if (!data_read ||
+                    (!gamma_only && (!std::isfinite(std::real(coefficient)) || !std::isfinite(std::imag(coefficient)))))
                 {
                     return incomplete_file("band " + std::to_string(i + 1) + " coefficients");
                 }
             }
         }
         ifs.close();
+        if (!gamma_only)
+        {
+            const int ordinal = ik + 1;
+            return check_kpoint(k_file, kvec_c[ik], ss, ordinal, binary, strict_kvec, scale, error_message);
+        }
         return true;
     }; // end read one file
         
@@ -560,7 +660,8 @@ bool ModuleIO::read_wfc_nao(
             for (size_t ic = 0; ic < candidates.size(); ++ic)
             {
                 read_success = read_one_file(candidates[ic], error_message, ik, ctot);
-                if (read_success)
+                // Never mask a corrupt or mismatched complex snapshot with a stale alternate.
+                if (read_success || (!gamma_only && opened))
                 {
                     break;
                 }
@@ -614,6 +715,8 @@ template bool ModuleIO::read_wfc_nao<double>(const std::string& global_readin_di
     const int nkstot,
     const int nspin,
     const bool binary,
+    const std::vector<ModuleBase::Vector3<double>> &kvec_c,
+    const bool strict_kvec,
     const int skip_band,
     const int istep);
 
@@ -627,6 +730,8 @@ template bool ModuleIO::read_wfc_nao<float>(const std::string& global_readin_dir
     const int nkstot,
     const int nspin,
     const bool binary,
+    const std::vector<ModuleBase::Vector3<double>> &kvec_c,
+    const bool strict_kvec,
     const int skip_band,
     const int istep);
 
@@ -639,6 +744,8 @@ template bool ModuleIO::read_wfc_nao<std::complex<double>>(const std::string& gl
     const int nkstot,
     const int nspin,
     const bool binary,
+    const std::vector<ModuleBase::Vector3<double>> &kvec_c,
+    const bool strict_kvec,
     const int skip_band,
     const int istep);
 
@@ -652,5 +759,7 @@ template bool ModuleIO::read_wfc_nao<std::complex<float>>(const std::string& glo
     const int nkstot,
     const int nspin,
     const bool binary,
+    const std::vector<ModuleBase::Vector3<double>> &kvec_c,
+    const bool strict_kvec,
     const int skip_band,
     const int istep);

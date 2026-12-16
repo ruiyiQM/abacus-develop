@@ -115,10 +115,12 @@ void ESolver_KS_LCAO_TDDFT<TR, Device>::before_all_runners(BaseCell &basecell, c
 
     if (this->inp_->init_wfc == "file")
     {
+        const int nkstot = this->kv.get_nkstot();
+        const bool binary = inp.init_wfc_file_format == "binary";
+        const bool strict_kvec = inp.mdp.md_restart;
         if (!ModuleIO::read_wfc_nao(
                 PARAM.globalv.global_readin_dir, this->pv, *(this->psi), this->pelec->ekb, this->pelec->wg,
-                this->kv.ik2iktot, this->kv.get_nkstot(), this->inp_->nspin,
-                this->inp_->init_wfc_file_format == "binary", 0, restart_step_))
+                this->kv.ik2iktot, nkstot, inp.nspin, binary, this->kv.kvec_c, strict_kvec, 0, restart_step_))
         {
             ModuleBase::WARNING_QUIT("ESolver_KS_LCAO_TDDFT", "Read electronic wavefunction from file failed!");
         }

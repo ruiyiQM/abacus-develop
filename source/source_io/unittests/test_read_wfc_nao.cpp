@@ -8,7 +8,14 @@
 #include "source_base/module_parallel/para_mpi_func.h"
 #include "source_base/module_parallel/para_world.h"
 
+#include "source_base/parallel_common.h"
+
 #include <cstdio>
+#include <iterator>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <sstream>
 
 /************************************************
  *  unit test of functions in read_wfc_nao.cpp
@@ -40,6 +47,8 @@ protected:
     int my_rank = 0;
     int nproc = 1;
     std::string binary_test_dir;
+    const std::vector<ModuleBase::Vector3<double>> no_kpoints;
+    const bool strict_kvec = true;
 
     void SetUp() override
     {
@@ -47,7 +56,15 @@ protected:
         MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
         MPI_Comm_size(MPI_COMM_WORLD, &nproc);
 #endif
-        binary_test_dir = "./read_wfc_nao_binary_np" + std::to_string(nproc) + "/";
+        if (my_rank == 0)
+        {
+            std::random_device random;
+            const unsigned int nonce = random();
+            binary_test_dir = testing::TempDir() + "read_wfc_nao_" + std::to_string(nonce) + "/";
+        }
+#ifdef __MPI
+        Parallel_Common::bcast_string(binary_test_dir);
+#endif
         ModuleBase::GlobalFunc::MAKE_DIR(binary_test_dir);
         world_barrier();
     }
@@ -115,7 +132,7 @@ TEST_F(ReadWfcNaoTest,ReadWfcNao)
 
       // Act
 	  ModuleIO::read_wfc_nao(readin_dir, ParaV, psid,
-			  ekb, wg, ik2iktot, nkstot, nspin, false);
+			  ekb, wg, ik2iktot, nkstot, nspin, false, no_kpoints, strict_kvec);
       // Assert
       EXPECT_NEAR(ekb(0,1),0.31482195194888534794941393,1e-5);
       EXPECT_NEAR(wg(0,1),0.0,1e-5);
@@ -161,7 +178,7 @@ TEST_F(ReadWfcNaoTest, ReadWfcNaoPart)
 
 	// Act
 	ModuleIO::read_wfc_nao(readin_dir, ParaV, psid,
-			ekb, wg, ik2iktot, nkstot, nspin, false, skip_band, nstep);
+			ekb, wg, ik2iktot, nkstot, nspin, false, no_kpoints, strict_kvec, skip_band, nstep);
 
     // Assert
     EXPECT_NEAR(ekb(0, 1), 7.4141254894954844445464914e-01, 1e-5);
@@ -211,7 +228,7 @@ TEST_F(ReadWfcNaoTest, ReadBinaryGamma)
                                        ik2iktot,
                                        1,
                                        1,
-                                       true));
+                                       true, no_kpoints, strict_kvec));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 0));
     EXPECT_DOUBLE_EQ(ekb(0, 1), ekb_source(0, 1));
     EXPECT_DOUBLE_EQ(wg(0, 0), wg_source(0, 0));
@@ -267,7 +284,7 @@ TEST_F(ReadWfcNaoTest, ReadTextWithCommentHeader)
                                        ik2iktot,
                                        1,
                                        1,
-                                       false));
+                                       false, no_kpoints, strict_kvec));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 0));
     EXPECT_DOUBLE_EQ(ekb(0, 1), ekb_source(0, 1));
     EXPECT_DOUBLE_EQ(wg(0, 0), wg_source(0, 0));
@@ -318,7 +335,7 @@ TEST_F(ReadWfcNaoTest, ReadBinaryGammaFloat)
                                        ik2iktot,
                                        1,
                                        1,
-                                       true));
+                                       true, no_kpoints, strict_kvec));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 0));
     EXPECT_DOUBLE_EQ(ekb(0, 1), ekb_source(0, 1));
     EXPECT_DOUBLE_EQ(wg(0, 0), wg_source(0, 0));
@@ -344,13 +361,14 @@ TEST_F(ReadWfcNaoTest, ReadBinaryComplex)
     ekb_source(0, 1) = 0.8;
     wg_source(0, 0) = 1.0;
     wg_source(0, 1) = 0.0;
+    const std::vector<ModuleBase::Vector3<double>> kpoints = {{0.25, 0.0, 0.0}};
     if (my_rank == 0)
     {
         ModuleIO::wfc_nao_write2file_complex(binary_test_dir + "wfk1_nao.dat",
                                              coefficients.data(),
                                              nlocal,
                                              0,
-                                             ModuleBase::Vector3<double>(0.25, 0.0, 0.0),
+                                             kpoints[0],
                                              ekb_source,
                                              wg_source,
                                              true,
@@ -371,7 +389,7 @@ TEST_F(ReadWfcNaoTest, ReadBinaryComplex)
                                        ik2iktot,
                                        1,
                                        1,
-                                       true));
+                                       true, kpoints, strict_kvec));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 0));
     EXPECT_DOUBLE_EQ(ekb(0, 1), ekb_source(0, 1));
     EXPECT_DOUBLE_EQ(wg(0, 0), wg_source(0, 0));
@@ -382,6 +400,247 @@ TEST_F(ReadWfcNaoTest, ReadBinaryComplex)
         EXPECT_DOUBLE_EQ(psi_read(0, 0, 0).imag(), coefficients[0].imag());
     }
 }
+
+namespace
+{
+class CartesianWfcTest : public ReadWfcNaoTest
+{
+  protected:
+    using Point = ModuleBase::Vector3<double>;
+    using Points = std::vector<Point>;
+    enum class Record
+    {
+        Normal,
+        StaleAlternate,
+        WrongOrdinal,
+        Truncated
+    };
+
+    Parallel_Orbitals para;
+    const int nlocal = 3;
+    const int nbands = 2;
+
+    void SetUp() override
+    {
+        ReadWfcNaoTest::SetUp();
+        initialize_parallel_orbitals(para, nlocal, nbands);
+    }
+
+    const int skip = 1;
+
+    std::vector<std::string> write_records(
+        const Points &file,
+        const Points &expected,
+        const bool binary,
+        const int nspin,
+        const Record record,
+        const std::vector<int> &indices)
+    {
+        const int nk = file.size();
+        const int type = binary ? 2 : 1;
+        const int stored_bands = nbands + skip;
+        const int rows = nk + 1;
+        ModuleBase::matrix energies(rows, stored_bands);
+        ModuleBase::matrix weights(rows, stored_bands);
+        std::vector<std::string> paths;
+        for (int ik = 0; ik < nk; ++ik)
+        {
+            const int index = record == Record::WrongOrdinal ? ik + 1 : ik;
+            const double marker = ik + 0.25;
+            energies(index, skip) = marker;
+            weights(index, skip) = 0.5;
+            const std::complex<double> value(marker, -marker);
+            const int count = nlocal * stored_bands;
+            std::vector<std::complex<double>> coefficients(count);
+            coefficients[nlocal] = value;
+            const std::string fixed =
+                ModuleIO::filename_output(binary_test_dir, "wf", "nao", ik, indices, nspin, nk, type, 1, false, 0);
+            paths.push_back(fixed);
+            std::string selected = fixed;
+            if (record == Record::StaleAlternate)
+            {
+                ModuleIO::wfc_nao_write2file_complex(
+                    fixed, coefficients.data(), nlocal, index, expected[ik], energies, weights, binary, false, "");
+                selected =
+                    ModuleIO::filename_output(binary_test_dir, "wf", "nao", ik, indices, nspin, nk, type, 2, false, 0);
+                paths.push_back(selected);
+            }
+            ModuleIO::wfc_nao_write2file_complex(
+                selected, coefficients.data(), nlocal, index, file[ik], energies, weights, binary, false, "");
+            if (record == Record::Truncated)
+            {
+                std::ifstream input(selected, std::ios::binary);
+                const std::istreambuf_iterator<char> begin(input);
+                const std::istreambuf_iterator<char> end;
+                const std::string bytes(begin, end);
+                input.close();
+                const std::size_t length = bytes.size() / 2;
+                std::ofstream output(selected, std::ios::binary);
+                output.write(bytes.data(), length);
+            }
+        }
+        return paths;
+    }
+
+    void check_diagnostics(const std::string &text, const int mismatches, const bool strict)
+    {
+        const std::string prefix = "Cartesian k-vector mismatch in " + binary_test_dir;
+        int count = 0;
+        std::size_t pos = text.find(prefix);
+        while (pos != std::string::npos)
+        {
+            ++count;
+            const std::size_t next = pos + prefix.size();
+            pos = text.find(prefix, next);
+        }
+        if (mismatches >= 0)
+        {
+            const int reports = strict && mismatches > 0 ? 1 : mismatches;
+            EXPECT_EQ(count, reports) << text;
+        }
+        if (mismatches > 0)
+        {
+            for (const char *field : {" at k-point ",
+                     "k_file=", "k_expected=", "s=", "residual=", "tolerance=", "symmetry", "KPT order", "lat0"})
+            {
+                EXPECT_NE(text.find(field), std::string::npos) << text;
+            }
+        }
+    }
+
+    // Exercise both policies on the same files. A negative count denotes
+    // structural corruption, which must fail even for a file guess.
+    void check(
+        const Points &file,
+        const Points &expected,
+        const bool binary,
+        const int nspin,
+        const int mismatches,
+        const Record record)
+    {
+        SCOPED_TRACE(
+            testing::Message() << "binary=" << binary << " first point=" << file.front()
+                               << " last point=" << file.back());
+        const int nk = file.size();
+        std::vector<int> indices(nk);
+        std::iota(indices.begin(), indices.end(), 0);
+        std::vector<std::string> paths;
+        if (my_rank == 0)
+        {
+            paths = write_records(file, expected, binary, nspin, record, indices);
+        }
+        world_barrier();
+        for (const bool strict : {true, false})
+        {
+            psi::Psi<std::complex<double>> psi;
+            ModuleBase::matrix ekb(nk, nbands);
+            ModuleBase::matrix wg(nk, nbands);
+            std::ostringstream log;
+            std::streambuf *previous = std::cout.rdbuf(log.rdbuf());
+            const bool ok = ModuleIO::read_wfc_nao(
+                binary_test_dir, para, psi, ekb, wg, indices, nk, nspin, binary, expected, strict, skip, 0);
+            std::cout.rdbuf(previous);
+            const bool should_load = mismatches == 0 || (!strict && mismatches > 0);
+            EXPECT_EQ(ok, should_load) << log.str();
+            if (my_rank == 0)
+            {
+                const std::string text = log.str();
+                check_diagnostics(text, mismatches, strict);
+            }
+            if (ok)
+            {
+                for (int ik = 0; ik < nk; ++ik)
+                {
+                    const double marker = ik + 0.25;
+                    EXPECT_DOUBLE_EQ(ekb(ik, 0), marker);
+                    EXPECT_DOUBLE_EQ(wg(ik, 0), 0.5);
+                    if (my_rank == 0)
+                    {
+                        const std::complex<double> value(marker, -marker);
+                        EXPECT_EQ(psi(ik, 0, 0), value);
+                    }
+                }
+            }
+        }
+        if (my_rank == 0)
+        {
+            for (const std::string &path : paths)
+            {
+                std::remove(path.c_str());
+            }
+        }
+    }
+};
+
+TEST_F(CartesianWfcTest, GammaAndChangeOfLatticeUnits)
+{
+    const Point gamma;
+    const Point floor(1e-12, 0, 0);
+    const Point above(1.01e-12, 0, 0);
+    const Point cutoff(1e-6, 0, 0);
+    const Point tiny(1.01e-6, 0, 0);
+    const double fraction = 1.0 / 3.0;
+    const Point third(fraction, 0, 0);
+    const Point tilted(-0.123456789, 0.234567891, 0.345678912);
+    const double scale = 10.2 / 1.8897268778;
+    const Points original = {gamma, third, tilted, gamma};
+    const Points rescaled = {gamma, third / scale, tilted / scale, gamma};
+    for (const bool binary : {true, false})
+    {
+        check(original, original, binary, 1, 0, Record::Normal);
+        check(original, rescaled, binary, 1, 0, Record::Normal);
+        check({floor, gamma}, {gamma, cutoff}, binary, 1, 0, Record::Normal);
+        check({above}, {gamma}, binary, 1, 1, Record::Normal);
+        check({cutoff}, {cutoff}, binary, 1, 1, Record::Normal);
+        check({tiny}, {tiny}, binary, 1, 0, Record::Normal);
+    }
+}
+
+TEST_F(CartesianWfcTest, SinglePositiveScaleAcrossSpins)
+{
+    const Point x(1, 0, 0);
+    const Point y(0, 1, 0);
+    const Point z(0, 0, 1);
+    const Point minus_x(-1, 0, 0);
+    const Point zero;
+    const Point twice(2, 0, 0);
+    const Point tilted(1, 1, 1);
+    const Points wrong = {{2, 1, 1}, {1, 2, 1}, {1, 1, 2}};
+    for (const bool binary : {true, false})
+    {
+        for (const Point &point : wrong)
+        {
+            check({point}, {tilted}, binary, 1, 1, Record::Normal);
+        }
+        check({zero, y}, {x, y}, binary, 1, 2, Record::Normal);
+        check({minus_x, x}, {x, minus_x}, binary, 1, 2, Record::Normal);
+        check({x, twice}, {x, x}, binary, 1, 1, Record::Normal);
+        check({x, z, twice, z}, {x, z, x, z}, binary, 2, 1, Record::Normal);
+        check({y}, {x}, binary, 1, 1, Record::StaleAlternate);
+        const double below = binary ? 1.000000009 : 1.0000001;
+        const double above = binary ? 1.000000011 : 1.0000003;
+        const Point inside(below, 0, 0);
+        const Point outside(above, 0, 0);
+        check({x, inside}, {x, x}, binary, 1, 0, Record::Normal);
+        check({x, outside}, {x, x}, binary, 1, 1, Record::Normal);
+    }
+}
+
+TEST_F(CartesianWfcTest, InvalidRecordsFailInBothModes)
+{
+    const Point x(1, 0, 0);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const Point invalid(nan, 0, 0);
+    for (const bool binary : {true, false})
+    {
+        check({x, x}, {x}, binary, 1, -1, Record::Normal);
+        check({invalid}, {x}, binary, 1, -1, Record::Normal);
+        check({x}, {invalid}, binary, 1, -1, Record::Normal);
+        check({x}, {x}, binary, 1, -1, Record::WrongOrdinal);
+        check({x}, {x}, binary, 1, -1, Record::Truncated);
+    }
+}
+} // namespace
 
 TEST_F(ReadWfcNaoTest, ReadBinaryPart)
 {
@@ -427,7 +686,7 @@ TEST_F(ReadWfcNaoTest, ReadBinaryPart)
                                        ik2iktot,
                                        1,
                                        1,
-                                       true,
+                                       true, no_kpoints, strict_kvec,
                                        skip_band));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 1));
     EXPECT_DOUBLE_EQ(ekb(0, 1), ekb_source(0, 2));
@@ -475,7 +734,7 @@ TEST_F(ReadWfcNaoTest, BinaryDoesNotFallBackToText)
                                         ik2iktot,
                                         1,
                                         1,
-                                        true));
+                                        true, no_kpoints, strict_kvec));
 }
 
 TEST_F(ReadWfcNaoTest, RejectTruncatedBinary)
@@ -505,7 +764,7 @@ TEST_F(ReadWfcNaoTest, RejectTruncatedBinary)
                                         ik2iktot,
                                         1,
                                         1,
-                                        true));
+                                        true, no_kpoints, strict_kvec));
 }
 
 TEST_F(ReadWfcNaoTest, ReadPsiDirectoryLayout)
@@ -576,7 +835,7 @@ TEST_F(ReadWfcNaoTest, ReadPsiDirectoryLayout)
                                        ik2iktot,
                                        1,
                                        1,
-                                       true,
+                                       true, no_kpoints, strict_kvec,
                                        0,
                                        istep));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 0));
@@ -778,7 +1037,7 @@ TEST_F(ReadWfcNaoTest, PositiveStepRejectsCumulativeFile)
                                         ik2iktot,
                                         1,
                                         1,
-                                        true,
+                                        true, no_kpoints, strict_kvec,
                                         0,
                                         restart_istep));
     if (my_rank == 0)
@@ -848,7 +1107,7 @@ TEST_F(ReadWfcNaoTest, ZeroStepFallsBackToCumulativeFile)
                                        ik2iktot,
                                        1,
                                        1,
-                                       true,
+                                       true, no_kpoints, strict_kvec,
                                        0,
                                        init_istep));
     EXPECT_DOUBLE_EQ(ekb(0, 0), ekb_source(0, 0));
